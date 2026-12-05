@@ -1,4 +1,5 @@
-"""Flask app: inspect, append, simulate mount/unmount, and repair split logs."""
+"""Flask app: inspect, append, simulate mount/unmount, repair split logs,
+and cap system-disk log bytes with an alarm-collector guarantee."""
 
 from __future__ import annotations
 
@@ -120,6 +121,8 @@ def api_append():
         rec = store.append(name, payload, seq=seq,
                            delay=max(0.0, min(delay, 60.0)),
                            fail=bool(data.get("fail")))
+    except store.QuotaExceeded as exc:
+        return _json_error(str(exc), 507, quota=store.quota_snapshot())
     except store.AppendFailure as exc:
         raise ApiError(str(exc), 503) from exc
     except ValueError as exc:
@@ -168,6 +171,46 @@ def api_rebuild():
     except ValueError as exc:
         return _json_error(str(exc), 400)
     return jsonify({"ok": True, **result.to_dict(), "status": store.status(name)})
+
+
+@app.get("/api/quota")
+def api_quota():
+    store.ensure_layout()
+    return jsonify({"ok": True, **store.quota_snapshot()})
+
+
+def _byte_field(data: dict, key: str) -> int:
+    value = data.get(key)
+    if isinstance(value, bool):
+        raise ApiError(f"{key} 必须是非负整数", 400)
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+    else:
+        raise ApiError(f"{key} 必须是非负整数", 400)
+    if number < 0:
+        raise ApiError(f"{key} 必须是非负整数", 400)
+    return number
+
+
+@app.post("/api/quota")
+def api_quota_set():
+    data = request.get_json(silent=True) or {}
+    total = _byte_field(data, "total_bytes")
+    guarantee = _byte_field(data, "guarantee_bytes")
+    alarm = (data.get("alarm_collector") or "").strip()
+    if not alarm:
+        raise ApiError("alarm_collector 必填", 400)
+    try:
+        store.set_quota(total, alarm, guarantee)
+    except store.QuotaConfigError as exc:
+        # The new config does not fit; the response explains why and the
+        # snapshot proves the old config is still in force.
+        return _json_error(str(exc), 409, quota=store.quota_snapshot())
+    except ValueError as exc:
+        raise ApiError(str(exc), 400) from exc
+    return jsonify({"ok": True, **store.quota_snapshot()})
 
 
 @app.get("/healthz")

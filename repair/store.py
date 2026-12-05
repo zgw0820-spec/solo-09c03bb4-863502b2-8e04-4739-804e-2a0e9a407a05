@@ -28,6 +28,10 @@ Invariants:
   the volume log while holding the exclusive lock.  The plan is recomputed
   under that lock, so every append confirmed before the swap is in the new
   file, and every append after the swap goes to the new file naturally.
+* System-disk log bytes are capped by a quota (see the "quota" section):
+  a total byte budget plus a guaranteed minimum reserved for one alarm
+  collector, counted as the UTF-8 bytes of complete log lines, both already
+  on disk and approved-but-not-yet-written.
 """
 
 from __future__ import annotations
@@ -267,13 +271,25 @@ def append(
 ) -> Record:
     """Append one record the way the collector does.
 
-    The target is resolved now, so a mount state change takes effect for the
-    next write.  Sequence allocation, target resolution and the write all
-    happen under the exclusive collector lock, so a record can never be
-    allocated against a file that is about to be replaced, and two writes
-    cannot claim the same sequence.  ``fail`` simulates a write failure
-    *before* any byte is written (e.g. ENOSPC), so previously confirmed
-    records remain intact and no partial record appears.
+    Approval happens first: while the volume is detached, the line's UTF-8
+    bytes are reserved as *pending* against the system-disk quota, so a
+    delayed append already counts while other collectors keep writing.  A
+    refused approval raises :class:`QuotaExceeded` before anything is
+    reserved.  While the volume is mounted the write does not touch the
+    system disk and needs no quota; a mount flip between approval and write
+    is settled at write time, before any byte is written.
+
+    The target is resolved at write time, so a mount state change takes
+    effect for the next write.  Sequence allocation, target resolution and
+    the write all happen under the exclusive collector lock, so a record can
+    never be allocated against a file that is about to be replaced, and two
+    writes cannot claim the same sequence.  ``fail`` simulates a write
+    failure *before* any byte is written (e.g. ENOSPC), so previously
+    confirmed records remain intact and no partial record appears.
+
+    A refused or failed append never consumes an automatic sequence number
+    (sequences are derived from the log content at write time) and its
+    pending quota is released as the failure propagates.
     """
     require_collector(collector)
     if not isinstance(payload, str) or not payload or "\n" in payload or "\r" in payload:
@@ -283,23 +299,73 @@ def append(
     if ts is not None and not validate_ts(ts):
         raise ValueError(f"invalid timestamp: {ts!r}")
 
-    with collector_lock(collector, exclusive=True):
-        if delay:
-            time.sleep(min(delay, 10.0))
-        if fail:
-            raise AppendFailure("injected append failure: no bytes written")
-        chosen = seq if seq is not None else next_seq(collector)
-        rec = Record(chosen, ts or now_ts(), payload)
-        # Resolve the target inside the lock so it cannot be swapped between
-        # "which disk is mounted" and "which file to open".
-        path = append_target(collector)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            os.write(fd, rec.encode().encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    # ---- quota approval -------------------------------------------------
+    # While the volume is detached the record will spill onto the system
+    # disk, so its bytes are reserved as *pending* up front and a refused
+    # approval raises QuotaExceeded before anything is reserved.  While the
+    # volume is mounted the record does not threaten the system disk and no
+    # quota is needed; if the mount flips before the write, the charge (or
+    # the refund) happens at write time, before any byte is written.
+    rec_ts = ts or now_ts()
+    if volume_mounted():
+        token: Optional[str] = None
+        nbytes = 0
+    else:
+        est_seq = seq if seq is not None else _estimate_seq(collector)
+        nbytes = len(Record(est_seq, rec_ts, payload).encode().encode("utf-8"))
+        token = _quota_reserve(collector, nbytes, est_seq)
+    try:
+        with collector_lock(collector, exclusive=True):
+            if delay:
+                time.sleep(min(delay, 10.0))
+            if fail:
+                raise AppendFailure("injected append failure: no bytes written")
+            chosen = seq if seq is not None else next_seq(collector)
+            rec = Record(chosen, rec_ts, payload)
+            actual = len(rec.encode().encode("utf-8"))
+            # Resolve the target inside the lock so it cannot be swapped
+            # between "which disk is mounted" and "which file to open".
+            path = append_target(collector)
+            on_system = path == log_path(collector, SYSTEM)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                if on_system:
+                    # Settle the quota and write in one quota-lock hold, so a
+                    # concurrent check can never count the same bytes both as
+                    # pending and as already on disk.
+                    with _quota_lock():
+                        if token is None:
+                            # The volume went away after approval: charge the
+                            # system disk now, before a byte lands there.
+                            token = _quota_reserve_locked(collector, actual,
+                                                          chosen)
+                        else:
+                            # The sequence may have gained a digit while the
+                            # append waited; top up (or refund) first.  A
+                            # refusal here still writes nothing.
+                            _quota_adjust_locked(token, collector,
+                                                 actual - nbytes)
+                        os.write(fd, rec.encode().encode("utf-8"))
+                        os.fsync(fd)
+                        _quota_forget_locked(token)
+                        token = None
+                else:
+                    # Remounted (or never unmounted): nothing lands on the
+                    # system disk, so any reservation is released unused.
+                    if token is not None:
+                        _quota_forget(token)
+                        token = None
+                    os.write(fd, rec.encode().encode("utf-8"))
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+    except BaseException:
+        if token is not None:
+            _quota_forget_quietly(token)
+        raise
+    if token is not None:
+        _quota_forget_quietly(token)
     return rec
 
 
@@ -321,6 +387,320 @@ def collector_lock(collector: str, *, exclusive: bool):
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+# -------------------------------------------------------------------- quota
+#
+# The system disk is small: while the log volume is detached, chatty debug
+# collectors can fill it and starve the alarm collector.  A quota config —
+# total bytes for system-disk logs, one alarm collector, and a guaranteed
+# minimum reserved for it — lives in ``SYS_DISK_DIR/quota.json``; appends
+# that were approved but not written yet are tracked in
+# ``quota-pending.json`` so every worker process sees the same accounting.
+# Both files are read/updated under ``.quota.lock`` (flock).
+#
+# Accounting unit: the UTF-8 bytes of *complete* log lines, both for lines
+# already on disk and for approved pending appends.
+#
+# Rules:
+# * the alarm collector may use the whole total (its guarantee is a floor,
+#   not a cap);
+# * every other collector shares ``total - max(0, guarantee - alarm_used)``,
+#   i.e. the total minus the alarm guarantee that is still unused;
+# * a refused or failed append frees its pending bytes and never consumes an
+#   automatic sequence number;
+# * a rebuild returns quota only when the stranded log physically leaves the
+#   system disk, because usage is measured from the live files.
+
+
+class QuotaExceeded(Exception):
+    """Append refused: the system-disk log quota has no room for it."""
+
+
+class QuotaConfigError(ValueError):
+    """New quota config does not fit current usage; the old config stays."""
+
+
+QUOTA_CONFIG = SYS_DISK_DIR / "quota.json"
+QUOTA_PENDING = SYS_DISK_DIR / "quota-pending.json"
+QUOTA_LOCKFILE = SYS_DISK_DIR / ".quota.lock"
+PENDING_TTL = 300.0  # seconds; a crashed worker's reservation expires
+
+
+@contextmanager
+def _quota_lock():
+    ensure_layout()
+    fd = os.open(QUOTA_LOCKFILE, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, obj) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def get_quota_config() -> Optional[dict]:
+    """The active quota config, or ``None`` when no cap is configured."""
+    cfg = _read_json(QUOTA_CONFIG)
+    if not isinstance(cfg, dict):
+        return None
+    try:
+        total = int(cfg["total_bytes"])
+        guarantee = int(cfg["guarantee_bytes"])
+        alarm = str(cfg["alarm_collector"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if total < 0 or guarantee < 0:
+        return None
+    return {"total_bytes": total, "guarantee_bytes": guarantee,
+            "alarm_collector": alarm, "updated": cfg.get("updated")}
+
+
+def _pending_entries(now: Optional[float] = None) -> list[dict]:
+    """Live (unexpired) pending-write reservations."""
+    now = time.time() if now is None else now
+    data = _read_json(QUOTA_PENDING)
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
+    live = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        try:
+            if float(e.get("expires", 0)) > now:
+                live.append(e)
+        except (TypeError, ValueError):
+            continue
+    return live
+
+
+def _save_pending(entries: list[dict]) -> None:
+    _write_json(QUOTA_PENDING, {"entries": entries})
+
+
+def _complete_line_bytes(path: Path) -> int:
+    """Bytes of ``\\n``-terminated lines; a trailing partial line is ignored."""
+    total = 0
+    tail = b""
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            parts = (tail + chunk).split(b"\n")
+            total += sum(len(p) + 1 for p in parts[:-1])
+            tail = parts[-1]
+    return total
+
+
+def system_disk_written() -> dict[str, int]:
+    """Complete-line UTF-8 bytes per collector log on the system disk."""
+    out: dict[str, int] = {}
+    logs = SYS_DISK_DIR / "logs"
+    if logs.is_dir():
+        for p in sorted(logs.iterdir()):
+            if p.is_file() and p.suffix == ".log" and not p.name.startswith("."):
+                out[p.stem] = _complete_line_bytes(p)
+    return out
+
+
+def _usage_locked(entries: list[dict]) -> dict:
+    """Written + pending bytes, per collector and in total.  Lock held."""
+    written = system_disk_written()
+    pending: dict[str, int] = {}
+    for e in entries:
+        try:
+            name = str(e["collector"])
+            pending[name] = pending.get(name, 0) + int(e["bytes"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    per = {}
+    for name in sorted(set(written) | set(pending)):
+        w, p = written.get(name, 0), pending.get(name, 0)
+        per[name] = {"written": w, "pending": p, "total": w + p}
+    return {
+        "collectors": per,
+        "written": sum(written.values()),
+        "pending": sum(pending.values()),
+        "total": sum(written.values()) + sum(pending.values()),
+    }
+
+
+def _split_usage(cfg: dict, usage: dict) -> tuple[int, int, int]:
+    """(alarm_used, others_used, still-unused alarm guarantee)."""
+    alarm_used = usage["collectors"].get(cfg["alarm_collector"], {}).get("total", 0)
+    others_used = usage["total"] - alarm_used
+    unused = max(0, cfg["guarantee_bytes"] - alarm_used)
+    return alarm_used, others_used, unused
+
+
+def _denial_reason(cfg: dict, usage: dict, collector: str,
+                   nbytes: int) -> Optional[str]:
+    """Why ``collector`` may not write ``nbytes`` more, or None if it may."""
+    alarm_used, others_used, unused = _split_usage(cfg, usage)
+    total = cfg["total_bytes"]
+    if collector == cfg["alarm_collector"]:
+        if alarm_used + nbytes <= total:
+            return None
+        return (f"报警采集器 {collector} 本次需写 {nbytes} 字节，已用 "
+                f"{alarm_used} 字节，超出系统盘日志总额度 {total} 字节"
+                f"（剩余 {max(0, total - alarm_used)} 字节）")
+    pool = total - unused
+    if others_used + nbytes <= pool:
+        return None
+    return (f"普通采集器 {collector} 本次需写 {nbytes} 字节，共用余量不足："
+            f"普通采集器已用 {others_used} 字节，可用上限 {pool} 字节"
+            f"（总额度 {total} 扣除报警保底未用部分 {unused} 字节），"
+            f"剩余 {max(0, pool - others_used)} 字节")
+
+
+def _estimate_seq(collector: str) -> int:
+    """Sequence an auto append is likely to get (for byte counting only)."""
+    with _quota_lock():
+        waiting = sum(1 for e in _pending_entries()
+                      if e.get("collector") == collector)
+    return next_seq(collector) + waiting
+
+
+def _quota_reserve_locked(collector: str, nbytes: int, est_seq: int) -> str:
+    """Approve an append (quota lock held): refuse or register pending bytes."""
+    cfg = get_quota_config()
+    entries = _pending_entries()
+    if cfg is not None:
+        reason = _denial_reason(cfg, _usage_locked(entries), collector, nbytes)
+        if reason is not None:
+            raise QuotaExceeded(reason)
+    token = uuid.uuid4().hex
+    entries.append({"id": token, "collector": collector, "bytes": nbytes,
+                    "est_seq": est_seq, "created": now_ts(),
+                    "expires": time.time() + PENDING_TTL})
+    _save_pending(entries)
+    return token
+
+
+def _quota_reserve(collector: str, nbytes: int, est_seq: int) -> str:
+    with _quota_lock():
+        return _quota_reserve_locked(collector, nbytes, est_seq)
+
+
+def _quota_adjust_locked(token: str, collector: str, delta: int) -> None:
+    """Grow/shrink a reservation once the real sequence number is known."""
+    if delta == 0:
+        return
+    entries = _pending_entries()
+    for e in entries:
+        if e.get("id") == token:
+            if delta > 0:
+                cfg = get_quota_config()
+                if cfg is not None:
+                    reason = _denial_reason(cfg, _usage_locked(entries),
+                                            collector, delta)
+                    if reason is not None:
+                        raise QuotaExceeded(reason)
+            e["bytes"] = int(e["bytes"]) + delta
+            e["expires"] = time.time() + PENDING_TTL
+            break
+    _save_pending(entries)
+
+
+def _quota_forget_locked(token: str) -> None:
+    """Drop a reservation: written bytes now count on disk, failed ones free."""
+    _save_pending([e for e in _pending_entries() if e.get("id") != token])
+
+
+def _quota_forget(token: str) -> None:
+    with _quota_lock():
+        _quota_forget_locked(token)
+
+
+def _quota_forget_quietly(token: str) -> None:
+    try:
+        _quota_forget(token)
+    except OSError:
+        # The write itself already succeeded (or the original error is
+        # propagating); a stale entry expires on its own within PENDING_TTL.
+        pass
+
+
+def quota_snapshot() -> dict:
+    """Config + usage + remaining writable bytes for the page."""
+    ensure_layout()
+    with _quota_lock():
+        cfg = get_quota_config()
+        usage = _usage_locked(_pending_entries())
+    snap: dict = {"configured": cfg is not None, "usage": usage}
+    if cfg is not None:
+        alarm_used, others_used, unused = _split_usage(cfg, usage)
+        total = cfg["total_bytes"]
+        snap["config"] = cfg
+        snap["remaining"] = {
+            "alarm_collector": cfg["alarm_collector"],
+            "alarm_used": alarm_used,
+            "others_used": others_used,
+            "unused_guarantee": unused,
+            "alarm_remaining": max(0, total - alarm_used),
+            "other_remaining": max(0, total - unused - others_used),
+        }
+    return snap
+
+
+def set_quota(total_bytes: int, alarm_collector: str,
+              guarantee_bytes: int) -> None:
+    """Install a quota config.
+
+    The new config takes effect only if it still holds everything already
+    written or approved-pending *and* leaves room for the alarm guarantee
+    that has not been used yet.  Otherwise :class:`QuotaConfigError` explains
+    why and the old config stays in force.
+    """
+    if (isinstance(total_bytes, bool) or not isinstance(total_bytes, int)
+            or total_bytes < 0):
+        raise ValueError("total_bytes 必须是非负整数")
+    if (isinstance(guarantee_bytes, bool) or not isinstance(guarantee_bytes, int)
+            or guarantee_bytes < 0):
+        raise ValueError("guarantee_bytes 必须是非负整数")
+    require_collector(alarm_collector)
+    if guarantee_bytes > total_bytes:
+        raise QuotaConfigError(
+            f"报警保底 {guarantee_bytes} 字节不能超过系统盘日志总额度 "
+            f"{total_bytes} 字节，沿用旧配置")
+    if not collector_exists(alarm_collector):
+        raise QuotaConfigError(
+            f"报警采集器不存在：{alarm_collector}，沿用旧配置")
+    with _quota_lock():
+        usage = _usage_locked(_pending_entries())
+        alarm_used = usage["collectors"].get(alarm_collector, {}).get("total", 0)
+        others_used = usage["total"] - alarm_used
+        if usage["total"] > total_bytes:
+            raise QuotaConfigError(
+                f"新总额度 {total_bytes} 字节容不下系统盘已落盘和待写的 "
+                f"{usage['total']} 字节（落盘 {usage['written']} + 待写 "
+                f"{usage['pending']}），沿用旧配置")
+        unused = max(0, guarantee_bytes - alarm_used)
+        if others_used + unused > total_bytes:
+            raise QuotaConfigError(
+                f"扣除普通采集器已用 {others_used} 字节后只剩 "
+                f"{total_bytes - others_used} 字节，装不下报警采集器 "
+                f"{alarm_collector} 尚未用到的保底 {unused} 字节，沿用旧配置")
+        _write_json(QUOTA_CONFIG, {
+            "total_bytes": total_bytes,
+            "alarm_collector": alarm_collector,
+            "guarantee_bytes": guarantee_bytes,
+            "updated": now_ts(),
+        })
 
 
 # ---------------------------------------------------------------- merge plan

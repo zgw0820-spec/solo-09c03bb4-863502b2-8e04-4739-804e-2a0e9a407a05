@@ -25,6 +25,22 @@
     <button id="toggleMount" class="warn">卸载日志卷（模拟脱挂）</button>
   </section>
 
+  <section class="card">
+    <h2>系统盘日志额度</h2>
+    <div class="note">已落盘与已放行待写的日志都按完整日志行的 UTF-8 字节计入。普通采集器只能使用「总额度 − 报警保底未用部分」的余量；报警采集器可用到总额度。新配置若容不下已写和待写、或留不足保底，会说明原因并沿用旧配置。</div>
+    <form id="quotaForm">
+      <div class="row">
+        <label>系统盘日志总字节数 <input id="quotaTotal" type="number" min="0" step="1" required placeholder="例如 1048576"></label>
+        <label>报警采集器 <select id="quotaAlarm"></select></label>
+        <label>报警保底字节数 <input id="quotaGuarantee" type="number" min="0" step="1" required placeholder="例如 65536"></label>
+      </div>
+      <button type="submit" class="primary">保存额度设置</button>
+      <div id="quotaResult" class="result"></div>
+    </form>
+    <div id="quotaMeta" class="meta"></div>
+    <div id="quotaUsage" class="meta"></div>
+  </section>
+
   <section class="grid">
     <div class="card">
       <h2>追加采集记录</h2>

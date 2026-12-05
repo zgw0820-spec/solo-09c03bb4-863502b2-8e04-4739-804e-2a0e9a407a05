@@ -39,6 +39,59 @@ function renderProblems(problems) {
   }
 }
 
+async function refreshQuota() {
+  const q = await api("/api/quota");
+  const sel = $("quotaAlarm");
+  const names = Array.from($("collector").options).map((o) => o.value);
+  const prev = sel.value;
+  sel.innerHTML = "";
+  for (const n of names) {
+    const opt = document.createElement("option");
+    opt.value = n;
+    opt.textContent = n;
+    sel.appendChild(opt);
+  }
+  if (q.configured) {
+    sel.value = q.config.alarm_collector;
+    if (document.activeElement !== $("quotaTotal")) $("quotaTotal").value = q.config.total_bytes;
+    if (document.activeElement !== $("quotaGuarantee")) $("quotaGuarantee").value = q.config.guarantee_bytes;
+    const r = q.remaining;
+    const u = q.usage;
+    $("quotaMeta").textContent =
+      `当前额度：总 ${q.config.total_bytes} 字节 · 报警采集器 ${r.alarm_collector} 保底 ${q.config.guarantee_bytes} 字节` +
+      `（未用保底 ${r.unused_guarantee} 字节）`;
+    $("quotaUsage").textContent =
+      `已落盘 ${u.written} 字节 · 待写 ${u.pending} 字节 · ` +
+      `报警采集器还可写 ${r.alarm_remaining} 字节 · 普通采集器还可写 ${r.other_remaining} 字节（共用余量）`;
+  } else {
+    if (prev && names.includes(prev)) sel.value = prev;
+    $("quotaMeta").textContent = "未设置额度：系统盘日志字节数不受限制。";
+    $("quotaUsage").textContent =
+      `已落盘 ${q.usage.written} 字节 · 待写 ${q.usage.pending} 字节`;
+  }
+  const parts = Object.entries(q.usage.collectors)
+    .map(([n, c]) => `${n}: ${c.total} 字节（落盘 ${c.written} / 待写 ${c.pending}）`);
+  if (parts.length) $("quotaUsage").textContent += ` ｜ ${parts.join("，")}`;
+}
+
+async function saveQuota(ev) {
+  ev.preventDefault();
+  const body = {
+    total_bytes: Number($("quotaTotal").value),
+    alarm_collector: $("quotaAlarm").value,
+    guarantee_bytes: Number($("quotaGuarantee").value),
+  };
+  try {
+    await api("/api/quota", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    setResult($("quotaResult"), "额度设置已生效。", "ok");
+  } catch (e) {
+    setResult($("quotaResult"), `额度设置未生效：${e.message}`, "err");
+  }
+  await refresh();
+}
+
 async function refresh() {
   const name = collector();
   try {
@@ -71,6 +124,8 @@ async function refresh() {
     renderProblems(plan.problems);
     const planLines = await api(`/api/log?collector=${encodeURIComponent(name)}&disk=plan`);
     $("planLines").textContent = planLines.lines.length ? planLines.lines.slice(-200).join("\n") : "（空）";
+
+    await refreshQuota();
   } catch (e) {
     setResult($("appendResult"), e.message, "err");
   }
@@ -148,4 +203,5 @@ $("refresh").addEventListener("click", refresh);
 $("toggleMount").addEventListener("click", toggleMount);
 $("appendForm").addEventListener("submit", appendRecord);
 $("rebuildBtn").addEventListener("click", rebuild);
+$("quotaForm").addEventListener("submit", saveQuota);
 refresh();

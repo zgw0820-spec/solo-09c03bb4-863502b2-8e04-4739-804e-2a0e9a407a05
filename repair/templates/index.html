@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>日志卷修复控制台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>日志卷修复控制台</h1>
+  <div class="sub">采集器日志脱挂后按序号合并 · 系统盘 / 日志卷模拟</div>
+</header>
+
+<main>
+  <section class="card toolbar">
+    <label>采集器
+      <select id="collector">
+        {% for c in collectors %}<option value="{{ c }}" {% if c == default_collector %}selected{% endif %}>{{ c }}</option>{% endfor %}
+      </select>
+    </label>
+    <button id="refresh" class="ghost">刷新状态</button>
+    <span class="spacer"></span>
+    <span class="badge" id="mountBadge">…</span>
+    <button id="toggleMount" class="warn">卸载日志卷（模拟脱挂）</button>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2>追加采集记录</h2>
+      <form id="appendForm">
+        <label>内容 <input id="payload" required maxlength="4096" placeholder="例如 sensor-42 / temperature=18.5"></label>
+        <div class="row">
+          <label>序号（可留空自动）<input id="seq" type="number" min="1" step="1" placeholder="自动"></label>
+          <label>写入延迟 (s)<input id="delay" type="number" min="0" step="0.1" value="0"></label>
+        </div>
+        <label class="check"><input id="appendFail" type="checkbox"> 模拟本次追加失败</label>
+        <button type="submit">追加</button>
+        <div id="appendResult" class="result"></div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>修复重建</h2>
+      <div class="note">按采集序号合并两路同名文件。同号同内容合并为一条；发现中间缺号或同号内容冲突时，指出问题序号并继续使用原日志。</div>
+      <div class="row">
+        <label>重建期间模拟追加内容<input id="duringAppend" placeholder="留空则不模拟"></label>
+        <label>该追加的序号<input id="duringSeq" type="number" min="1" placeholder="自动"></label>
+      </div>
+      <div class="row">
+        <label>延后切换 (s)<input id="stageDelay" type="number" min="0" step="0.1" value="0.2"></label>
+        <label>注入失败
+          <select id="failAt">
+            <option value="">不注入</option>
+            <option value="before_swap">切换前失败</option>
+            <option value="append">重建中追加失败</option>
+          </select>
+        </label>
+      </div>
+      <label class="check"><input id="force" type="checkbox"> 有问题时仍强制合并</label>
+      <button id="rebuildBtn" class="primary">开始修复并切换</button>
+      <div id="rebuildResult" class="result"></div>
+    </div>
+  </section>
+
+  <section class="grid two">
+    <div class="card">
+      <h2>日志卷 <span class="path" id="volPath"></span></h2>
+      <div id="volMeta" class="meta"></div>
+      <pre id="volLines" class="log"></pre>
+    </div>
+    <div class="card">
+      <h2>系统盘 <span class="path" id="sysPath"></span></h2>
+      <div id="sysMeta" class="meta"></div>
+      <pre id="sysLines" class="log"></pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>合并计划 / 问题序号</h2>
+    <div id="planMeta" class="meta"></div>
+    <ul id="problems" class="problems"></ul>
+    <div class="note">灰底为计划中按序号去重后的合并结果（最近 200 条）。</div>
+    <pre id="planLines" class="log"></pre>
+  </section>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+name: log-repair
+
+services:
+  repair:
+    build: .
+    image: log-repair:latest
+    ports:
+      - "8080:8080"
+    environment:
+      SYS_DISK_DIR: /data/system-disk
+      LOG_VOLUME_DIR: /data/log-volume
+    volumes:
+      # Two separate directories simulate the two disks.  They are
+      # intentionally *not* the container layer, so the scenario survives
+      # restarts.
+      - ./data/system-disk:/data/system-disk
+      - ./data/log-volume:/data/log-volume
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
